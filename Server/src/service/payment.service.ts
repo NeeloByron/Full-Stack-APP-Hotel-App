@@ -54,6 +54,10 @@ export async function initializePayment(input: InitializePaymentInput,) {
     throw new Error("This booking is already confirmed.",)
   }
 
+  if (Date.now() - booking.createdAt.getTime() > 30 * 60 * 1000 ) {
+    throw new Error("This booking has expired. Please book again.")
+  }
+
   const secretKey = process.env.PAYSTACK_SECRET_KEY
 
   if (!secretKey) {

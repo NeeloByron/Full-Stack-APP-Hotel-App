@@ -30,6 +30,15 @@ export async function createBooking(input: CreateBookingInput) {
     )
   }
 
+  const SA_OFFSET = 2 * 60 * 60 * 1000 
+  const toSADate = (date: Date) => new Date(date.getTime() + SA_OFFSET).toISOString().slice(0, 10)
+
+  if (toSADate(checkInDate) < toSADate(new Date())) {
+    throw new Error(
+      "Check-in date cannot be in the past.",
+    )
+  }
+
   // 2. Validate guests and rooms
   if (!Number.isInteger(guests) || guests < 1) {
     throw new Error(
@@ -72,14 +81,10 @@ export async function createBooking(input: CreateBookingInput) {
   }
 
   // 4. Check room capacity
-
-  const maximumGuests =
-    roomType.capacity * rooms
+  const maximumGuests = roomType.capacity * rooms
 
   if (guests > maximumGuests) {
-    throw new Error(
-      `These rooms can accommodate a maximum of ${maximumGuests} guests.`,
-    )
+    throw new Error(`These rooms can accommodate a maximum of ${maximumGuests} guests.`,)
   }
 
   if (rooms > roomType.quantity) {
@@ -88,96 +93,46 @@ export async function createBooking(input: CreateBookingInput) {
     )
   }
 
-  // 5. Find overlapping bookings
-  const overlappingBookings =
-    await prisma.booking.findMany({
-      where: {
-        roomTypeId,
+  const nights = Math.ceil((checkOutDate.getTime() - checkInDate.getTime()) / (1000 * 60 * 60 * 24))
+  const nightlyPrice = Number(roomType.price)
+  const totalPrice = nightlyPrice * nights * rooms
 
-        status: {
-          in: ["PENDING", "CONFIRMED"],
-        },
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "RoomType" WHERE id = ${roomTypeId} FOR UPDATE` // locks this room type, so two people can't take the last room together
 
-        // Two bookings overlap when: existing check-in < new check-out AND existing check-out > new check-in
-        checkIn: {
-          lt: checkOutDate,
-        },
-
-        checkOut: {
-          gt: checkInDate,
-        },
-      },
-
-      select: {
-        rooms: true,
+    const holdStart = new Date(Date.now() - 30 * 60 * 1000) // unpaid bookings only hold a room for 30 minutes
+    const overlapping = await tx.booking.aggregate({
+       _sum: { rooms: true },
+       where: {
+         roomTypeId,
+         checkIn: { lt: checkOutDate },
+         checkOut: { gt: checkInDate },
+         OR: [
+           { status: "CONFIRMED" },
+           { status: "PENDING", createdAt: { gte: holdStart } },
+        ],
       },
     })
 
-  // Count how many rooms are already reserved.
- const alreadyBookedRooms = overlappingBookings.reduce(
-   (
-     total: number,
-     booking: (typeof overlappingBookings)[number],
-   ) => total + booking.rooms,
-   0,
- )
+    const availableRooms = roomType.quantity - (overlapping._sum.rooms ?? 0)
 
-  const availableRooms =
-    roomType.quantity - alreadyBookedRooms
+    if (rooms > availableRooms) {
+      throw new Error(`Only ${Math.max(availableRooms, 0)} room(s) are available for those dates.`)
+    }
 
-  if (rooms > availableRooms) {
-    throw new Error(
-      `Only ${availableRooms} room(s) are available for those dates.`,
-    )
-  }
-
-  // 6. Calculate number of nights
-  const millisecondsPerDay =
-    1000 * 60 * 60 * 24
-
-  const nights = Math.ceil(
-    (checkOutDate.getTime() -
-      checkInDate.getTime()) /
-      millisecondsPerDay,
-  )
-
-  // Prisma Decimal often arrives as something convertible to a number.
-  const nightlyPrice =
-    Number(roomType.price)
-
-  // Backend calculates the price. Never trust total price from frontend.
-  const totalPrice =
-    nightlyPrice * nights * rooms
-
-  // 7. Save booking to PostgreSQL
-  const booking =
-    await prisma.booking.create({
+    return tx.booking.create({
       data: {
-        userId,
-        hotelId,
-        roomTypeId,
+        userId, hotelId, roomTypeId, guests, rooms, nightlyPrice, totalPrice,
         checkIn: checkInDate,
         checkOut: checkOutDate,
-        guests,
-        rooms,
-        nightlyPrice,
-        totalPrice,
         status: "PENDING",
       },
-
-      include: {
-        user: true,
-        hotel: true,
-        roomType: true,
-      },
+      include: { user: true, hotel: true, roomType: true },
     })
-
-  return booking
+  })
 }
 
-export async function getBookingsForUser(
-  auth0Id: string,
-) {
+export async function getBookingsForUser( auth0Id: string,) {
   // Find the logged-in user in our database.
   const user = await prisma.user.findUnique({
     where: {
@@ -252,4 +207,4 @@ export async function cancelBookingForUser(
 
     include: { hotel: true, roomType: true, },
   })
-}
+} 
